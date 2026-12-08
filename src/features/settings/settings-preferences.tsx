@@ -127,8 +127,8 @@ function PreferencesForm({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="system">System</SelectItem>
-                <SelectItem value="light">Light (#F8FAFC)</SelectItem>
-                <SelectItem value="dark">Dark (#090F1C)</SelectItem>
+                <SelectItem value="light">Light (#F6F8F5)</SelectItem>
+                <SelectItem value="dark">Dark (#0E1111)</SelectItem>
               </SelectContent>
             </Select>
           </div>

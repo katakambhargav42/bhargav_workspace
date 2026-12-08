@@ -145,7 +145,79 @@ export const SENSITIVE_COMMIT_PATHS = [
 ] as const;
 
 export const MAX_EDITOR_FILE_BYTES = 512 * 1024; // 512 KiB per editor file
-export const MAX_COMMIT_TOTAL_BYTES = 2 * 1024 * 1024; // 2 MiB atomic commit payload budget
+export const MAX_COMMIT_TOTAL_BYTES = 4 * 1024 * 1024; // 4 MiB atomic commit payload budget
+export const MAX_GITHUB_UPLOAD_REQUEST_BYTES = 4 * 1024 * 1024; // 4 MiB conservative Vercel Functions limit
+export const MAX_GITHUB_SINGLE_FILE_BYTES = 3.5 * 1024 * 1024; // 3.5 MiB per file in direct multipart upload
+export const MAX_GITHUB_UPLOAD_FILE_COUNT = 50;
+
+export const GITHUB_BINARY_EXTENSIONS = new Set<string>([
+  'pdf',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'ico',
+  'gif',
+  'docx',
+  'xlsx',
+  'pptx',
+  'zip',
+]);
+
+export const GITHUB_ALLOWED_UPLOAD_EXTENSIONS = new Set<string>([
+  'pdf',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'ico',
+  'gif',
+  'docx',
+  'xlsx',
+  'pptx',
+  'zip',
+  'html',
+  'htm',
+  'css',
+  'scss',
+  'js',
+  'jsx',
+  'ts',
+  'tsx',
+  'mjs',
+  'cjs',
+  'json',
+  'md',
+  'mdx',
+  'txt',
+  'csv',
+  'java',
+  'py',
+  'c',
+  'cpp',
+  'cc',
+  'h',
+  'hpp',
+  'sql',
+  'yml',
+  'yaml',
+  'toml',
+  'xml',
+  'svg',
+  'gitignore',
+  'gitkeep',
+  'example',
+]);
+
+export const GITHUB_SAFE_INLINE_PREVIEW_MIMES: Record<string, string> = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  ico: 'image/x-icon',
+  gif: 'image/gif',
+};
 
 export const DEFAULT_APP_PREFERENCES = {
   theme: 'system' as 'light' | 'dark' | 'system',

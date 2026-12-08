@@ -37,7 +37,9 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: `pnpm dev -p ${PORT}`,
+    command: process.env.PLAYWRIGHT_USE_START
+      ? `pnpm start -p ${PORT}`
+      : `pnpm dev -p ${PORT}`,
     url: `${baseURL}/login`,
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,
@@ -52,6 +54,9 @@ export default defineConfig({
       ALLOW_LOCAL_SQLITE: 'true',
       LOCAL_SQLITE_PATH: './data/playwright-e2e.db',
       ENABLE_TEST_AUTH_HARNESS: 'true',
+      GITHUB_APP_ID: '123456',
+      GITHUB_APP_INSTALLATION_ID: '654321',
+      GITHUB_APP_PRIVATE_KEY_BASE64: 'cGxheXdyaWdodC10ZXN0LWtleS1ub3QtcmVhbA==',
       NODE_ENV: 'test',
     },
   },

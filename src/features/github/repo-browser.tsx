@@ -5,19 +5,33 @@ import Link from 'next/link';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Activity,
+  AlertTriangle,
+  ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
+  Download,
   ExternalLink,
+  Eye,
   FileCode2,
+  FilePlus2,
   Folder,
+  FolderInput,
+  FolderPlus,
+  FolderUp,
   GitBranch,
   GitCommit,
   GitMerge,
   GitPullRequest,
+  History,
   Lock,
   MessageSquarePlus,
+  MoreHorizontal,
+  Pencil,
   Plus,
   ShieldAlert,
+  Trash2,
+  Upload,
 } from 'lucide-react';
 import { ConfirmActionDialog } from '@/components/shared/confirm-action-dialog';
 import { IntegrationBanner } from '@/components/shared/integration-banner';
@@ -32,6 +46,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -44,7 +65,16 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/components/ui/toast-provider';
+import { DEFAULT_PROTECTED_BRANCHES } from '@/lib/constants';
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/lib/utils';
+import {
+  isBinaryFilename,
+  isSensitiveCommitPath,
+  isValidRepoPath,
+  normalizeRepoRelativePath,
+} from '@/server/github/safety';
+import { StagingPanel, type StagedOperationItem } from './staging-panel';
+import { UploadDialog } from './upload-dialog';
 
 type RepoTab = 'files' | 'branches' | 'commits' | 'pull-requests' | 'issues' | 'actions';
 
@@ -107,6 +137,39 @@ export function RepoBrowser({
   const [commentText, setCommentText] = React.useState('');
   const [busy, setBusy] = React.useState(false);
 
+  // Explorer upload, staging & file/folder operation states
+  const [uploadState, setUploadState] = React.useState<{
+    open: boolean;
+    mode: 'files' | 'folder' | 'replace';
+    destinationDir: string;
+    initialFiles?: File[];
+    replaceTargetPath?: string;
+  }>({ open: false, mode: 'files', destinationDir: '' });
+  const [explorerDragOver, setExplorerDragOver] = React.useState(false);
+  const [stagedOps, setStagedOps] = React.useState<StagedOperationItem[]>([]);
+  const [lastExplorerCommit, setLastExplorerCommit] = React.useState<{
+    sha: string;
+    htmlUrl: string;
+    message: string;
+  } | null>(null);
+  const [createFileModalOpen, setCreateFileModalOpen] = React.useState(false);
+  const [newFileNameInput, setNewFileNameInput] = React.useState('');
+  const [newFileContentInput, setNewFileContentInput] = React.useState('');
+  const [createFolderModalOpen, setCreateFolderModalOpen] = React.useState(false);
+  const [newFolderNameInput, setNewFolderNameInput] = React.useState('');
+  const [createFolderGitkeep, setCreateFolderGitkeep] = React.useState(true);
+  const [pathOpDialog, setPathOpDialog] = React.useState<{
+    mode: 'rename' | 'move' | 'copy' | 'rename_folder' | 'move_folder';
+    sourcePath: string;
+    targetInput: string;
+  } | null>(null);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = React.useState<{
+    kind: 'file' | 'folder';
+    path: string;
+    affectedCount: number;
+  } | null>(null);
+  const [historyFilePath, setHistoryFilePath] = React.useState<string | null>(null);
+
   const overviewQuery = useQuery<OverviewPayload>({
     queryKey: ['github-overview', owner, repo],
     enabled: githubConfigured,
@@ -131,6 +194,39 @@ export function RepoBrowser({
       const params = new URLSearchParams({ ref: effectiveBranch, path: currentPath });
       const res = await fetch(`/api/github/repos/${owner}/${repo}/contents?${params.toString()}`);
       if (!res.ok) throw new Error('Failed to load repository contents');
+      return res.json();
+    },
+  });
+
+  const treeQuery = useQuery<{
+    branchSha: string;
+    dirs: string[];
+    files: Array<{ path: string; sha: string; size: number }>;
+    truncated: boolean;
+  }>({
+    queryKey: ['github-tree', owner, repo, effectiveBranch],
+    enabled: githubConfigured && tab === 'files' && Boolean(effectiveBranch),
+    queryFn: async () => {
+      const res = await fetch(
+        `/api/github/repos/${owner}/${repo}/tree?branch=${encodeURIComponent(effectiveBranch)}`,
+      );
+      if (!res.ok) throw new Error('Failed to load repository tree');
+      return res.json();
+    },
+  });
+
+  const fileHistoryQuery = useQuery<{
+    commits: Array<{ sha: string; message: string; authorName: string; date: string | null; htmlUrl: string }>;
+  }>({
+    queryKey: ['github-file-history', owner, repo, effectiveBranch, historyFilePath],
+    enabled: githubConfigured && Boolean(historyFilePath) && Boolean(effectiveBranch),
+    queryFn: async () => {
+      const params = new URLSearchParams({
+        sha: effectiveBranch,
+        path: historyFilePath ?? '',
+      });
+      const res = await fetch(`/api/github/repos/${owner}/${repo}/commits?${params.toString()}`);
+      if (!res.ok) throw new Error('Failed to load file commit history');
       return res.json();
     },
   });
@@ -403,6 +499,169 @@ export function RepoBrowser({
 
   const pathSegments = currentPath ? currentPath.split('/').filter(Boolean) : [];
   const branches = overviewQuery.data?.branches ?? [];
+  const activeBranchObj = branches.find((b) => b.name === effectiveBranch);
+  const isProtectedBranch = Boolean(
+    activeBranchObj?.protected ||
+      (DEFAULT_PROTECTED_BRANCHES as readonly string[]).includes(effectiveBranch),
+  );
+  const activeBranchSha = treeQuery.data?.branchSha || activeBranchObj?.sha || '';
+  const currentDirectoryForActions =
+    contentsQuery.data?.kind === 'directory' || !currentPath
+      ? currentPath
+      : pathSegments.slice(0, -1).join('/');
+
+  const refreshRepoFilesState = (commit?: { sha: string; htmlUrl: string; message: string }) => {
+    if (commit) setLastExplorerCommit(commit);
+    void queryClient.invalidateQueries({ queryKey: ['github-contents', owner, repo] });
+    void queryClient.invalidateQueries({ queryKey: ['github-tree', owner, repo] });
+    void queryClient.invalidateQueries({ queryKey: ['github-overview', owner, repo] });
+    void queryClient.invalidateQueries({ queryKey: ['github-commits', owner, repo] });
+  };
+
+  const stageOperation = (op: StagedOperationItem) => {
+    setStagedOps((prev) => [...prev, op]);
+  };
+
+  const handleStageNewFile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newFileNameInput.trim();
+    const clean = normalizeRepoRelativePath(
+      currentDirectoryForActions && !raw.includes('/')
+        ? `${currentDirectoryForActions}/${raw}`
+        : raw,
+    );
+    if (!isValidRepoPath(clean) || isSensitiveCommitPath(clean)) {
+      notify({
+        title: 'Invalid or protected path',
+        description: 'Choose a valid non-sensitive repository file path.',
+        variant: 'error',
+      });
+      return;
+    }
+    stageOperation({
+      id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      label: `Create ${clean}`,
+      sizeBytes: new Blob([newFileContentInput]).size,
+      isBinary: isBinaryFilename(clean),
+      change: {
+        path: clean,
+        action: 'upsert',
+        content: newFileContentInput,
+        encoding: 'utf8',
+      },
+    });
+    setCreateFileModalOpen(false);
+    setNewFileNameInput('');
+    setNewFileContentInput('');
+    notify({ title: 'New file staged for commit', description: clean, variant: 'default' });
+  };
+
+  const handleCreateFolderSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = newFolderNameInput.trim().replace(/^\/+|\/+$/g, '');
+    const cleanFolder = normalizeRepoRelativePath(
+      currentDirectoryForActions && !raw.includes('/')
+        ? `${currentDirectoryForActions}/${raw}`
+        : raw,
+    );
+    if (!isValidRepoPath(cleanFolder) || isSensitiveCommitPath(cleanFolder)) {
+      notify({
+        title: 'Invalid folder name',
+        description: 'Enter a valid relative folder name.',
+        variant: 'error',
+      });
+      return;
+    }
+    setCreateFolderModalOpen(false);
+    setNewFolderNameInput('');
+    if (createFolderGitkeep) {
+      const gitkeepPath = `${cleanFolder}/.gitkeep`;
+      stageOperation({
+        id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        label: `Create folder ${cleanFolder} (.gitkeep)`,
+        sizeBytes: 0,
+        change: {
+          path: gitkeepPath,
+          action: 'upsert',
+          content: '',
+          encoding: 'utf8',
+        },
+      });
+      notify({
+        title: 'Folder placeholder staged',
+        description: `${gitkeepPath} added to staging panel.`,
+        variant: 'default',
+      });
+    } else {
+      setUploadState({
+        open: true,
+        mode: 'files',
+        destinationDir: cleanFolder,
+      });
+    }
+  };
+
+  const handleSubmitPathOp = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pathOpDialog) return;
+    const targetClean = normalizeRepoRelativePath(pathOpDialog.targetInput);
+    if (!isValidRepoPath(targetClean) || isSensitiveCommitPath(targetClean)) {
+      notify({
+        title: 'Invalid destination path',
+        description: 'Target path cannot be empty, sensitive, or escape repository bounds.',
+        variant: 'error',
+      });
+      return;
+    }
+    if (targetClean === pathOpDialog.sourcePath) {
+      setPathOpDialog(null);
+      return;
+    }
+
+    const allFiles = treeQuery.data?.files ?? [];
+    if (pathOpDialog.mode === 'rename_folder' || pathOpDialog.mode === 'move_folder') {
+      const prefix = `${pathOpDialog.sourcePath}/`;
+      const affectedCount = allFiles.filter((f) => f.path.startsWith(prefix)).length;
+      stageOperation({
+        id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        label: `${pathOpDialog.mode === 'rename_folder' ? 'Rename' : 'Move'} folder ${pathOpDialog.sourcePath} -> ${targetClean}`,
+        affectedCount,
+        change: {
+          path: targetClean,
+          previousPath: pathOpDialog.sourcePath,
+          action: 'rename_folder',
+        },
+      });
+    } else if (pathOpDialog.mode === 'copy') {
+      const fileMeta = allFiles.find((f) => f.path === pathOpDialog.sourcePath);
+      stageOperation({
+        id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        label: `Copy ${pathOpDialog.sourcePath} -> ${targetClean}`,
+        sizeBytes: fileMeta?.size,
+        isBinary: isBinaryFilename(targetClean),
+        change: {
+          path: targetClean,
+          sourcePath: pathOpDialog.sourcePath,
+          action: 'copy',
+        },
+      });
+    } else {
+      const fileMeta = allFiles.find((f) => f.path === pathOpDialog.sourcePath);
+      stageOperation({
+        id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        label: `${pathOpDialog.mode === 'rename' ? 'Rename' : 'Move'} ${pathOpDialog.sourcePath} -> ${targetClean}`,
+        sizeBytes: fileMeta?.size,
+        isBinary: isBinaryFilename(targetClean),
+        change: {
+          path: targetClean,
+          previousPath: pathOpDialog.sourcePath,
+          action: 'rename',
+        },
+      });
+    }
+    setPathOpDialog(null);
+    notify({ title: 'Operation staged for commit', variant: 'default' });
+  };
 
   const navTabs: Array<{ id: RepoTab; label: string; href: string }> = [
     { id: 'files', label: 'Files', href: `/github/repositories/${owner}/${repo}` },
@@ -513,31 +772,161 @@ export function RepoBrowser({
 
           {/* Tab: Files & README */}
           {tab === 'files' ? (
-            <div className="flex flex-col gap-5">
-              <div className="flex flex-wrap items-center gap-1.5 text-sm">
-                <button
-                  type="button"
-                  onClick={() => setCurrentPath('')}
-                  className="font-medium text-primary hover:underline"
-                >
-                  {repo}
-                </button>
-                {pathSegments.map((seg, idx) => {
-                  const target = pathSegments.slice(0, idx + 1).join('/');
-                  return (
-                    <React.Fragment key={target}>
-                      <ChevronRight className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                      <button
-                        type="button"
-                        onClick={() => setCurrentPath(target)}
-                        className="text-foreground hover:underline"
+            <div
+              className="flex flex-col gap-5"
+              onDragOver={(e) => {
+                e.preventDefault();
+                setExplorerDragOver(true);
+              }}
+              onDragLeave={() => setExplorerDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setExplorerDragOver(false);
+                const dropped = Array.from(e.dataTransfer.files ?? []);
+                if (dropped.length > 0) {
+                  setUploadState({
+                    open: true,
+                    mode: 'files',
+                    destinationDir: currentDirectoryForActions,
+                    initialFiles: dropped,
+                  });
+                }
+              }}
+            >
+              {!overviewQuery.data.repo.private ? (
+                <div className="flex items-start gap-2.5 rounded-xl border border-warning/40 bg-warning-soft px-4 py-2.5 text-xs text-warning-foreground">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+                  <span>
+                    <strong className="font-semibold">Public repository:</strong> Any files uploaded
+                    or committed to <span className="font-mono">{owner}/{repo}</span> are publicly
+                    visible on GitHub.
+                  </span>
+                </div>
+              ) : null}
+
+              {isProtectedBranch ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warning/40 bg-warning-soft px-4 py-2.5 text-xs text-warning-foreground">
+                  <div className="flex items-center gap-2">
+                    <Lock className="size-4 shrink-0 text-warning" aria-hidden="true" />
+                    <span>
+                      Branch <strong className="font-mono">{effectiveBranch}</strong> is protected.
+                      Create a feature branch before committing uploads or file changes.
+                    </span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setNewBranchOpen(true)}
+                  >
+                    <GitBranch className="size-3.5" aria-hidden="true" />
+                    Create Feature Branch
+                  </Button>
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5 text-sm">
+                  <button
+                    type="button"
+                    onClick={() => setCurrentPath('')}
+                    className="font-medium text-primary hover:underline"
+                  >
+                    {repo}
+                  </button>
+                  {pathSegments.map((seg, idx) => {
+                    const target = pathSegments.slice(0, idx + 1).join('/');
+                    return (
+                      <React.Fragment key={target}>
+                        <ChevronRight className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                        <button
+                          type="button"
+                          onClick={() => setCurrentPath(target)}
+                          className="text-foreground hover:underline"
+                        >
+                          {seg}
+                        </button>
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="sm" variant="outline">
+                        <Plus className="size-4" aria-hidden="true" />
+                        <span>Add File</span>
+                        <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-52">
+                      <DropdownMenuItem onSelect={() => setCreateFileModalOpen(true)}>
+                        <FilePlus2 className="size-4" aria-hidden="true" />
+                        <span>Create new file</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          setUploadState({
+                            open: true,
+                            mode: 'files',
+                            destinationDir: currentDirectoryForActions,
+                          })
+                        }
                       >
-                        {seg}
-                      </button>
-                    </React.Fragment>
-                  );
-                })}
+                        <Upload className="size-4" aria-hidden="true" />
+                        <span>Upload files</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        onSelect={() =>
+                          setUploadState({
+                            open: true,
+                            mode: 'folder',
+                            destinationDir: currentDirectoryForActions,
+                          })
+                        }
+                      >
+                        <FolderUp className="size-4" aria-hidden="true" />
+                        <span>Upload folder</span>
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onSelect={() => setCreateFolderModalOpen(true)}>
+                        <FolderPlus className="size-4" aria-hidden="true" />
+                        <span>Create folder</span>
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
               </div>
+
+              {explorerDragOver ? (
+                <div className="rounded-xl border-2 border-dashed border-primary bg-accent-soft/40 px-4 py-6 text-center text-sm font-medium text-foreground">
+                  Drop files here to upload to{' '}
+                  <span className="font-mono">
+                    {currentDirectoryForActions ? `${currentDirectoryForActions}/` : '/'}
+                  </span>
+                </div>
+              ) : null}
+
+              <StagingPanel
+                owner={owner}
+                repo={repo}
+                repoPrivate={overviewQuery.data.repo.private}
+                branch={effectiveBranch}
+                branchSha={activeBranchSha}
+                destinationDir={currentDirectoryForActions}
+                isProtectedBranch={isProtectedBranch}
+                items={stagedOps}
+                lastCommit={lastExplorerCommit}
+                onRemoveItem={(id) =>
+                  setStagedOps((prev) => prev.filter((item) => item.id !== id))
+                }
+                onClearAll={() => setStagedOps([])}
+                onCreateFeatureBranch={() => setNewBranchOpen(true)}
+                onCommitSuccess={(commit) => {
+                  setStagedOps([]);
+                  refreshRepoFilesState(commit);
+                }}
+              />
 
               {contentsQuery.isLoading ? (
                 <Skeleton className="h-52 w-full" />
@@ -545,15 +934,28 @@ export function RepoBrowser({
                 <div className="overflow-hidden rounded-xl border border-border bg-surface">
                   <ul className="divide-y divide-border">
                     {contentsQuery.data.entries.map(
-                      (entry: { name: string; path: string; type: string; size: number }) => (
-                        <li key={entry.path}>
-                          <button
-                            type="button"
-                            onClick={() => setCurrentPath(entry.path)}
-                            className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm transition-colors hover:bg-surface-subtle"
+                      (entry: { name: string; path: string; type: string; size: number }) => {
+                        const isDir = entry.type === 'dir';
+                        const nestedCount = isDir
+                          ? (treeQuery.data?.files ?? []).filter((f) =>
+                              f.path.startsWith(`${entry.path}/`),
+                            ).length
+                          : 1;
+                        const githubEntryUrl = `https://github.com/${owner}/${repo}/${
+                          isDir ? 'tree' : 'blob'
+                        }/${encodeURIComponent(effectiveBranch)}/${entry.path}`;
+
+                        return (
+                          <li
+                            key={entry.path}
+                            className="flex items-center justify-between gap-2 px-4 py-2 transition-colors hover:bg-surface-subtle"
                           >
-                            <span className="flex min-w-0 items-center gap-2.5">
-                              {entry.type === 'dir' ? (
+                            <button
+                              type="button"
+                              onClick={() => setCurrentPath(entry.path)}
+                              className="flex min-w-0 flex-1 items-center gap-2.5 py-0.5 text-left text-sm"
+                            >
+                              {isDir ? (
                                 <Folder className="size-4 shrink-0 text-primary" aria-hidden="true" />
                               ) : (
                                 <FileCode2
@@ -562,32 +964,252 @@ export function RepoBrowser({
                                 />
                               )}
                               <span className="truncate font-medium">{entry.name}</span>
-                            </span>
-                            <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                              {entry.type === 'dir' ? 'Folder' : formatBytes(entry.size)}
-                            </span>
-                          </button>
-                        </li>
-                      ),
+                            </button>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <span className="text-xs text-muted-foreground tabular-nums">
+                                {isDir ? 'Folder' : formatBytes(entry.size)}
+                              </span>
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    size="icon-sm"
+                                    variant="ghost"
+                                    aria-label={`Actions for ${entry.name}`}
+                                  >
+                                    <MoreHorizontal className="size-4" aria-hidden="true" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent align="end" className="w-56">
+                                  {isDir ? (
+                                    <>
+                                      <DropdownMenuItem onSelect={() => setCurrentPath(entry.path)}>
+                                        <Folder className="size-4" aria-hidden="true" />
+                                        <span>Open folder</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setUploadState({
+                                            open: true,
+                                            mode: 'files',
+                                            destinationDir: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <Upload className="size-4" aria-hidden="true" />
+                                        <span>Upload files here</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setPathOpDialog({
+                                            mode: 'rename_folder',
+                                            sourcePath: entry.path,
+                                            targetInput: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <Pencil className="size-4" aria-hidden="true" />
+                                        <span>Rename folder</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setPathOpDialog({
+                                            mode: 'move_folder',
+                                            sourcePath: entry.path,
+                                            targetInput: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <FolderInput className="size-4" aria-hidden="true" />
+                                        <span>Move folder</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuSeparator />
+                                      <DropdownMenuItem
+                                        destructive
+                                        onSelect={() =>
+                                          setDeleteConfirmTarget({
+                                            kind: 'folder',
+                                            path: entry.path,
+                                            affectedCount: nestedCount,
+                                          })
+                                        }
+                                      >
+                                        <Trash2 className="size-4" aria-hidden="true" />
+                                        <span>Delete folder</span>
+                                      </DropdownMenuItem>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <DropdownMenuItem onSelect={() => setCurrentPath(entry.path)}>
+                                        <Eye className="size-4" aria-hidden="true" />
+                                        <span>Preview</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem asChild>
+                                        <a
+                                          href={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                                            effectiveBranch,
+                                          )}&path=${encodeURIComponent(entry.path)}&mode=download`}
+                                          download={entry.name}
+                                        >
+                                          <Download className="size-4" aria-hidden="true" />
+                                          <span>Download</span>
+                                        </a>
+                                      </DropdownMenuItem>
+                                      {!isBinaryFilename(entry.name) ? (
+                                        <DropdownMenuItem asChild>
+                                          <Link
+                                            href={`/editor?owner=${owner}&repo=${repo}&branch=${encodeURIComponent(
+                                              effectiveBranch,
+                                            )}&path=${encodeURIComponent(entry.path)}`}
+                                          >
+                                            <Code2 className="size-4" aria-hidden="true" />
+                                            <span>Edit text file</span>
+                                          </Link>
+                                        </DropdownMenuItem>
+                                      ) : null}
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setUploadState({
+                                            open: true,
+                                            mode: 'replace',
+                                            destinationDir: currentDirectoryForActions,
+                                            replaceTargetPath: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <Upload className="size-4" aria-hidden="true" />
+                                        <span>Replace from device</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuSeparator />
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setPathOpDialog({
+                                            mode: 'rename',
+                                            sourcePath: entry.path,
+                                            targetInput: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <Pencil className="size-4" aria-hidden="true" />
+                                        <span>Rename</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setPathOpDialog({
+                                            mode: 'move',
+                                            sourcePath: entry.path,
+                                            targetInput: entry.path,
+                                          })
+                                        }
+                                      >
+                                        <FolderInput className="size-4" aria-hidden="true" />
+                                        <span>Move</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() =>
+                                          setPathOpDialog({
+                                            mode: 'copy',
+                                            sourcePath: entry.path,
+                                            targetInput: `${entry.path}.copy`,
+                                          })
+                                        }
+                                      >
+                                        <Copy className="size-4" aria-hidden="true" />
+                                        <span>Copy</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuItem
+                                        onSelect={() => setHistoryFilePath(entry.path)}
+                                      >
+                                        <History className="size-4" aria-hidden="true" />
+                                        <span>View history</span>
+                                      </DropdownMenuItem>
+                                      <DropdownMenuSeparator />
+                                      <DropdownMenuItem
+                                        destructive
+                                        onSelect={() =>
+                                          setDeleteConfirmTarget({
+                                            kind: 'file',
+                                            path: entry.path,
+                                            affectedCount: 1,
+                                          })
+                                        }
+                                      >
+                                        <Trash2 className="size-4" aria-hidden="true" />
+                                        <span>Delete</span>
+                                      </DropdownMenuItem>
+                                    </>
+                                  )}
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem asChild>
+                                    <a href={githubEntryUrl} target="_blank" rel="noreferrer">
+                                      <ExternalLink className="size-4" aria-hidden="true" />
+                                      <span>Open on GitHub</span>
+                                    </a>
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                          </li>
+                        );
+                      },
                     )}
                   </ul>
                 </div>
               ) : contentsQuery.data?.kind === 'file' ? (
                 <Card>
-                  <CardHeader className="flex flex-row items-center justify-between">
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
                     <div>
                       <CardTitle className="font-mono text-sm">{contentsQuery.data.path}</CardTitle>
-                      <CardDescription>{formatBytes(contentsQuery.data.size)}</CardDescription>
+                      <CardDescription className="tabular-nums">
+                        {formatBytes(contentsQuery.data.size)}
+                      </CardDescription>
                     </div>
-                    <Button size="sm" asChild>
-                      <Link
-                        href={`/editor?owner=${owner}&repo=${repo}&branch=${encodeURIComponent(
-                          effectiveBranch,
-                        )}&path=${encodeURIComponent(contentsQuery.data.path)}`}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" variant="outline" asChild>
+                        <a
+                          href={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                            effectiveBranch,
+                          )}&path=${encodeURIComponent(contentsQuery.data.path)}&mode=download`}
+                          download={contentsQuery.data.name}
+                        >
+                          <Download className="size-3.5" aria-hidden="true" />
+                          Download
+                        </a>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          setUploadState({
+                            open: true,
+                            mode: 'replace',
+                            destinationDir: currentDirectoryForActions,
+                            replaceTargetPath: contentsQuery.data.path,
+                          })
+                        }
                       >
-                        Edit in Code Studio
-                      </Link>
-                    </Button>
+                        <Upload className="size-3.5" aria-hidden="true" />
+                        Replace
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setHistoryFilePath(contentsQuery.data.path)}
+                      >
+                        <History className="size-3.5" aria-hidden="true" />
+                        History
+                      </Button>
+                      <Button size="sm" asChild>
+                        <Link
+                          href={`/editor?owner=${owner}&repo=${repo}&branch=${encodeURIComponent(
+                            effectiveBranch,
+                          )}&path=${encodeURIComponent(contentsQuery.data.path)}`}
+                        >
+                          Edit in Code Studio
+                        </Link>
+                      </Button>
+                    </div>
                   </CardHeader>
                   <CardContent>
                     <pre className="max-h-[60dvh] overflow-auto rounded-lg border border-border bg-surface-subtle p-4 font-mono text-xs leading-relaxed">
@@ -597,6 +1219,50 @@ export function RepoBrowser({
                 </Card>
               ) : contentsQuery.data?.kind === 'image' ? (
                 <Card>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <CardTitle className="font-mono text-sm">{contentsQuery.data.path}</CardTitle>
+                      <CardDescription className="tabular-nums">
+                        Image • {formatBytes(contentsQuery.data.size)}
+                      </CardDescription>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" variant="outline" asChild>
+                        <a
+                          href={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                            effectiveBranch,
+                          )}&path=${encodeURIComponent(contentsQuery.data.path)}&mode=download`}
+                          download={contentsQuery.data.name}
+                        >
+                          <Download className="size-3.5" aria-hidden="true" />
+                          Download
+                        </a>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          setUploadState({
+                            open: true,
+                            mode: 'replace',
+                            destinationDir: currentDirectoryForActions,
+                            replaceTargetPath: contentsQuery.data.path,
+                          })
+                        }
+                      >
+                        <Upload className="size-3.5" aria-hidden="true" />
+                        Replace
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setHistoryFilePath(contentsQuery.data.path)}
+                      >
+                        <History className="size-3.5" aria-hidden="true" />
+                        History
+                      </Button>
+                    </div>
+                  </CardHeader>
                   <CardContent className="flex flex-col items-center p-6">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
@@ -606,11 +1272,109 @@ export function RepoBrowser({
                     />
                   </CardContent>
                 </Card>
+              ) : contentsQuery.data?.kind === 'pdf' ? (
+                <Card>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <CardTitle className="font-mono text-sm">{contentsQuery.data.path}</CardTitle>
+                      <CardDescription className="tabular-nums">
+                        PDF Document • {formatBytes(contentsQuery.data.size)}
+                      </CardDescription>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" variant="outline" asChild>
+                        <a
+                          href={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                            effectiveBranch,
+                          )}&path=${encodeURIComponent(contentsQuery.data.path)}&mode=download`}
+                          download={contentsQuery.data.name}
+                        >
+                          <Download className="size-3.5" aria-hidden="true" />
+                          Download PDF
+                        </a>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          setUploadState({
+                            open: true,
+                            mode: 'replace',
+                            destinationDir: currentDirectoryForActions,
+                            replaceTargetPath: contentsQuery.data.path,
+                          })
+                        }
+                      >
+                        <Upload className="size-3.5" aria-hidden="true" />
+                        Replace
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setHistoryFilePath(contentsQuery.data.path)}
+                      >
+                        <History className="size-3.5" aria-hidden="true" />
+                        History
+                      </Button>
+                      <Button size="sm" variant="ghost" asChild>
+                        <a
+                          href={contentsQuery.data.htmlUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          <ExternalLink className="size-3.5" aria-hidden="true" />
+                          Open on GitHub
+                        </a>
+                      </Button>
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <iframe
+                      src={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                        effectiveBranch,
+                      )}&path=${encodeURIComponent(contentsQuery.data.path)}&mode=preview`}
+                      title={`PDF Preview: ${contentsQuery.data.name}`}
+                      className="h-[70dvh] w-full rounded-lg border border-border bg-surface-subtle"
+                    />
+                  </CardContent>
+                </Card>
               ) : (
                 <Card>
-                  <CardContent className="flex items-center gap-3 p-5 text-sm text-muted-foreground">
-                    <ShieldAlert className="size-5 shrink-0 text-warning" aria-hidden="true" />
-                    <span>{contentsQuery.data?.message ?? 'Item cannot be displayed inline.'}</span>
+                  <CardContent className="flex flex-wrap items-center justify-between gap-3 p-5 text-sm text-muted-foreground">
+                    <div className="flex items-center gap-3">
+                      <ShieldAlert className="size-5 shrink-0 text-warning" aria-hidden="true" />
+                      <span>{contentsQuery.data?.message ?? 'Item cannot be displayed inline.'}</span>
+                    </div>
+                    {contentsQuery.data?.path ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button size="sm" variant="outline" asChild>
+                          <a
+                            href={`/api/github/repos/${owner}/${repo}/raw?ref=${encodeURIComponent(
+                              effectiveBranch,
+                            )}&path=${encodeURIComponent(contentsQuery.data.path)}&mode=download`}
+                            download={contentsQuery.data.name}
+                          >
+                            <Download className="size-3.5" aria-hidden="true" />
+                            Download
+                          </a>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            setUploadState({
+                              open: true,
+                              mode: 'replace',
+                              destinationDir: currentDirectoryForActions,
+                              replaceTargetPath: contentsQuery.data.path,
+                            })
+                          }
+                        >
+                          <Upload className="size-3.5" aria-hidden="true" />
+                          Replace
+                        </Button>
+                      </div>
+                    ) : null}
                   </CardContent>
                 </Card>
               )}
@@ -1163,6 +1927,253 @@ export function RepoBrowser({
         busy={busy}
         onConfirm={handleMergePr}
       />
+
+      <UploadDialog
+        open={uploadState.open}
+        onOpenChange={(o) => setUploadState((prev) => ({ ...prev, open: o }))}
+        owner={owner}
+        repo={repo}
+        repoPrivate={overviewQuery.data?.repo.private ?? true}
+        branch={effectiveBranch}
+        branchSha={activeBranchSha}
+        isProtectedBranch={isProtectedBranch}
+        initialDestinationDir={uploadState.destinationDir}
+        availableDirs={treeQuery.data?.dirs ?? []}
+        existingFiles={treeQuery.data?.files ?? []}
+        initialMode={uploadState.mode}
+        initialFiles={uploadState.initialFiles}
+        replaceTargetPath={uploadState.replaceTargetPath}
+        onCreateFeatureBranch={() => setNewBranchOpen(true)}
+        onCommitSuccess={(commit) => {
+          refreshRepoFilesState({
+            sha: commit.sha,
+            htmlUrl: commit.htmlUrl,
+            message: commit.message,
+          });
+        }}
+      />
+
+      <Dialog open={createFileModalOpen} onOpenChange={setCreateFileModalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Create New Text File</DialogTitle>
+            <DialogDescription>
+              Stage a new text file in{' '}
+              <span className="font-mono text-xs text-foreground">
+                {currentDirectoryForActions || '/'}
+              </span>{' '}
+              on branch <span className="font-mono text-xs text-foreground">{effectiveBranch}</span>.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleStageNewFile} className="flex flex-col gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="repo-new-file-name">File name or relative path</Label>
+              <Input
+                id="repo-new-file-name"
+                value={newFileNameInput}
+                onChange={(e) => setNewFileNameInput(e.target.value)}
+                placeholder="notes/summary.md"
+                required
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="repo-new-file-content">Contents</Label>
+              <Textarea
+                id="repo-new-file-content"
+                rows={7}
+                className="font-mono text-xs"
+                value={newFileContentInput}
+                onChange={(e) => setNewFileContentInput(e.target.value)}
+                placeholder="# Title&#10;"
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setCreateFileModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit">Stage File</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={createFolderModalOpen} onOpenChange={setCreateFolderModalOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Create Folder</DialogTitle>
+            <DialogDescription>
+              Git tracks files rather than empty directories. Stage a{' '}
+              <code className="font-mono text-xs">.gitkeep</code> placeholder or upload your first
+              file directly into the new folder.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleCreateFolderSubmit} className="flex flex-col gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="repo-new-folder-name">Folder path</Label>
+              <Input
+                id="repo-new-folder-name"
+                value={newFolderNameInput}
+                onChange={(e) => setNewFolderNameInput(e.target.value)}
+                placeholder="docs/certificates"
+                required
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-foreground">
+              <input
+                type="checkbox"
+                checked={createFolderGitkeep}
+                onChange={(e) => setCreateFolderGitkeep(e.target.checked)}
+                className="size-4 rounded border-border accent-primary"
+              />
+              <span>Create `.gitkeep` placeholder file (uncheck to upload files into folder now)</span>
+            </label>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setCreateFolderModalOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit">
+                {createFolderGitkeep ? 'Stage Folder (.gitkeep)' : 'Upload First File'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(pathOpDialog)} onOpenChange={(o) => !o && setPathOpDialog(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {pathOpDialog?.mode === 'rename'
+                ? 'Rename File'
+                : pathOpDialog?.mode === 'move'
+                  ? 'Move File'
+                  : pathOpDialog?.mode === 'copy'
+                    ? 'Copy File'
+                    : pathOpDialog?.mode === 'rename_folder'
+                      ? 'Rename Folder'
+                      : 'Move Folder'}
+            </DialogTitle>
+            <DialogDescription>
+              Source: <span className="font-mono text-xs text-foreground">{pathOpDialog?.sourcePath}</span>
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSubmitPathOp} className="flex flex-col gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="repo-target-path-input">Destination path</Label>
+              <Input
+                id="repo-target-path-input"
+                value={pathOpDialog?.targetInput ?? ''}
+                onChange={(e) =>
+                  setPathOpDialog((prev) =>
+                    prev ? { ...prev, targetInput: e.target.value } : prev,
+                  )
+                }
+                required
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setPathOpDialog(null)}>
+                Cancel
+              </Button>
+              <Button type="submit">Stage Change</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmActionDialog
+        open={Boolean(deleteConfirmTarget)}
+        onOpenChange={(o) => !o && setDeleteConfirmTarget(null)}
+        title={
+          deleteConfirmTarget?.kind === 'folder'
+            ? `Stage deletion of folder "${deleteConfirmTarget.path}"?`
+            : `Stage deletion of "${deleteConfirmTarget?.path ?? ''}"?`
+        }
+        description={
+          deleteConfirmTarget?.kind === 'folder'
+            ? `This will stage deletion of folder "${deleteConfirmTarget.path}" and ${deleteConfirmTarget.affectedCount} nested file(s). You will still review and confirm before committing to GitHub.`
+            : `This will stage removing "${deleteConfirmTarget?.path ?? ''}" from branch "${effectiveBranch}".`
+        }
+        confirmLabel="Stage Deletion"
+        destructive
+        onConfirm={() => {
+          if (!deleteConfirmTarget) return;
+          if (deleteConfirmTarget.kind === 'folder') {
+            stageOperation({
+              id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              label: `Delete folder ${deleteConfirmTarget.path}`,
+              affectedCount: deleteConfirmTarget.affectedCount,
+              change: {
+                path: deleteConfirmTarget.path,
+                action: 'delete_folder',
+              },
+            });
+          } else {
+            const fileMeta = (treeQuery.data?.files ?? []).find(
+              (f) => f.path === deleteConfirmTarget.path,
+            );
+            stageOperation({
+              id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              label: `Delete ${deleteConfirmTarget.path}`,
+              sizeBytes: fileMeta?.size,
+              change: {
+                path: deleteConfirmTarget.path,
+                action: 'delete',
+              },
+            });
+          }
+          setDeleteConfirmTarget(null);
+          notify({ title: 'Deletion staged for commit', variant: 'default' });
+        }}
+      />
+
+      <Dialog open={Boolean(historyFilePath)} onOpenChange={(o) => !o && setHistoryFilePath(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <History className="size-4 text-primary" aria-hidden="true" />
+              <span>File Commit History</span>
+            </DialogTitle>
+            <DialogDescription className="font-mono text-xs">
+              {historyFilePath} ({effectiveBranch})
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-80 overflow-y-auto">
+            {fileHistoryQuery.isLoading ? (
+              <Skeleton className="h-32 w-full" />
+            ) : (fileHistoryQuery.data?.commits ?? []).length === 0 ? (
+              <p className="py-4 text-sm text-muted-foreground">No commits found for this path.</p>
+            ) : (
+              <ul className="divide-y divide-border">
+                {(fileHistoryQuery.data?.commits ?? []).map((c) => (
+                  <li key={c.sha} className="flex items-start justify-between gap-3 py-2.5 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium text-foreground">{c.message}</p>
+                      <p className="mt-0.5 text-muted-foreground">
+                        {c.authorName} • {c.date ? formatRelativeTime(c.date) : '—'}
+                      </p>
+                    </div>
+                    <a
+                      href={c.htmlUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1 font-mono text-primary hover:underline"
+                    >
+                      {c.sha.slice(0, 7)}
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setHistoryFilePath(null)}>
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

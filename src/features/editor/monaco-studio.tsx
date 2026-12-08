@@ -8,6 +8,7 @@ import type * as MonacoApi from 'monaco-editor';
 import {
   AlertTriangle,
   Check,
+  ExternalLink,
   FileCode2,
   FileDiff,
   FilePlus2,
@@ -46,6 +47,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/components/ui/toast-provider';
 import { DEFAULT_PROTECTED_BRANCHES } from '@/lib/constants';
 import type { RepoSummary } from '@/server/github/service';
@@ -164,8 +166,13 @@ export function MonacoStudio({ githubConfigured }: { githubConfigured: boolean }
   const [newBranchName, setNewBranchName] = React.useState('');
 
   const [commitMessage, setCommitMessage] = React.useState('');
+  const [commitDescription, setCommitDescription] = React.useState('');
   const [commitConfirmOpen, setCommitConfirmOpen] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
+  const [lastCommitInfo, setLastCommitInfo] = React.useState<{
+    sha: string;
+    htmlUrl?: string;
+  } | null>(null);
 
   const editorRef = React.useRef<MonacoApi.editor.IStandaloneCodeEditor | null>(null);
 
@@ -411,15 +418,20 @@ export function MonacoStudio({ githubConfigured }: { githubConfigured: boolean }
           branch: effectiveBranch,
           expectedBaseSha: currentBranchObj.sha,
           message: commitMessage.trim(),
+          description: commitDescription.trim() || undefined,
           changes,
         }),
       });
       const body = (await res.json()) as {
-        commit?: { sha: string };
-        error?: { code?: string; message?: string };
+        commit?: { sha: string; htmlUrl?: string };
+        error?: string | { code?: string; message?: string };
       };
       if (!res.ok) {
-        throw new Error(body.error?.message || 'Commit failed');
+        const errMsg =
+          typeof body.error === 'string'
+            ? body.error
+            : body.error?.message || 'Commit failed';
+        throw new Error(errMsg);
       }
 
       // Reset dirty state & prune committed drafts
@@ -429,7 +441,11 @@ export function MonacoStudio({ githubConfigured }: { githubConfigured: boolean }
           .map((t) => ({ ...t, originalContent: t.content, isNew: false })),
       );
       setCommitMessage('');
+      setCommitDescription('');
       setCommitConfirmOpen(false);
+      if (body.commit?.sha) {
+        setLastCommitInfo({ sha: body.commit.sha, htmlUrl: body.commit.htmlUrl });
+      }
       notify({
         title: 'Commit created on GitHub',
         description: `${effectiveBranch} @ ${body.commit?.sha.slice(0, 7) ?? ''}`,
@@ -857,6 +873,20 @@ export function MonacoStudio({ githubConfigured }: { githubConfigured: boolean }
               <GitCommit className="size-4" aria-hidden="true" />
               <span>Review & Commit</span>
             </Button>
+            {lastCommitInfo ? (
+              <a
+                href={
+                  lastCommitInfo.htmlUrl ??
+                  `https://github.com/${owner}/${repo}/commit/${lastCommitInfo.sha}`
+                }
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 font-mono text-xs text-primary hover:underline"
+              >
+                <span>{lastCommitInfo.sha.slice(0, 7)}</span>
+                <ExternalLink className="size-3" aria-hidden="true" />
+              </a>
+            ) : null}
           </div>
         </div>
       </div>
@@ -944,6 +974,19 @@ export function MonacoStudio({ githubConfigured }: { githubConfigured: boolean }
               <p>
                 <strong>Message:</strong> {commitMessage}
               </p>
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label htmlFor="studio-commit-desc" className="text-xs">
+                Optional description
+              </Label>
+              <Textarea
+                id="studio-commit-desc"
+                rows={2}
+                value={commitDescription}
+                onChange={(e) => setCommitDescription(e.target.value)}
+                placeholder="Additional details for this commit..."
+                className="text-xs"
+              />
             </div>
             <ul className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-border p-2.5">
               {dirtyTabs.map((t) => (

@@ -9,13 +9,16 @@ const commitSchema = z.object({
   branch: z.string().min(1).max(120),
   expectedBaseSha: z.string().min(7).max(64),
   message: z.string().min(1).max(500),
+  description: z.string().max(4000).optional(),
   changes: z
     .array(
       z.object({
         path: z.string().min(1).max(400),
-        action: z.enum(['upsert', 'delete', 'rename']),
+        action: z.enum(['upsert', 'delete', 'rename', 'copy', 'delete_folder', 'rename_folder']),
         content: z.string().optional(),
+        encoding: z.enum(['utf8', 'base64']).optional(),
         previousPath: z.string().max(400).optional(),
+        sourcePath: z.string().max(400).optional(),
       }),
     )
     .min(1)
@@ -41,6 +44,7 @@ export async function GET(
       owner,
       repo,
       sha: searchParams.get('sha') || undefined,
+      path: searchParams.get('path') || undefined,
       page: Number(searchParams.get('page') || 1),
     });
     return jsonOk({ commits });
@@ -57,7 +61,7 @@ export async function POST(
     const auth = await requireApiAuth(request);
     assertRecentAuth(auth);
     const { owner, repo } = await context.params;
-    const body = await readJsonBody(request, commitSchema, 2.5 * 1024 * 1024);
+    const body = await readJsonBody(request, commitSchema, 4 * 1024 * 1024);
     const result = await commitStagedChanges({
       userId: auth.userId,
       owner,
@@ -65,6 +69,7 @@ export async function POST(
       branch: body.branch,
       expectedBaseSha: body.expectedBaseSha,
       message: body.message,
+      description: body.description,
       changes: body.changes,
     });
     return jsonOk({ commit: result }, 201);

@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { marked } from 'marked';
 import sanitizeHtml from 'sanitize-html';
-import { DEFAULT_PROTECTED_BRANCHES, MAX_EDITOR_FILE_BYTES } from '@/lib/constants';
+import {
+  DEFAULT_PROTECTED_BRANCHES,
+  GITHUB_SAFE_INLINE_PREVIEW_MIMES,
+  MAX_EDITOR_FILE_BYTES,
+  MAX_GITHUB_UPLOAD_REQUEST_BYTES,
+} from '@/lib/constants';
 import { getDbClient, isDatabaseAvailable } from '@/server/db/client';
 import { recordAuditEvent } from '@/server/security/audit';
 import { HttpError } from '@/server/security/http';
@@ -11,7 +16,10 @@ import {
   isLikelyBinaryBuffer,
   isProtectedBranch,
   isValidRepoPath,
+  normalizeRepoRelativePath,
+  resolveDuplicateRepoPath,
   validateCommitPlan,
+  validateGitHubUploadBatch,
   type StagedFileChange,
 } from './safety';
 
@@ -289,7 +297,20 @@ export async function getRepoContents(params: {
 
     const size = data.size ?? 0;
     const ext = data.name.split('.').pop()?.toLowerCase() ?? '';
-    const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext);
+    const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'ico'].includes(ext);
+    const isPdf = ext === 'pdf';
+
+    if (isPdf) {
+      return {
+        kind: 'pdf' as const,
+        path: data.path,
+        name: data.name,
+        size,
+        sha: data.sha,
+        ref: targetRef,
+        htmlUrl: data.html_url ?? null,
+      };
+    }
 
     if (size > MAX_EDITOR_FILE_BYTES && !isImage) {
       return {
@@ -299,7 +320,7 @@ export async function getRepoContents(params: {
         size,
         sha: data.sha,
         htmlUrl: data.html_url ?? null,
-        message: `File is ${size} bytes (exceeds ${MAX_EDITOR_FILE_BYTES / 1024} KB studio limit). View or download on GitHub.`,
+        message: `File is ${size} bytes (exceeds ${MAX_EDITOR_FILE_BYTES / 1024} KB studio limit). Download or view on GitHub.`,
       };
     }
 
@@ -324,6 +345,7 @@ export async function getRepoContents(params: {
         jpeg: 'image/jpeg',
         webp: 'image/webp',
         gif: 'image/gif',
+        ico: 'image/x-icon',
       };
       return {
         kind: 'image' as const,
@@ -458,6 +480,7 @@ export async function listRepoCommits(params: {
   owner: string;
   repo: string;
   sha?: string;
+  path?: string;
   page?: number;
 }) {
   const octokit = await getInstallationOctokit();
@@ -467,6 +490,7 @@ export async function listRepoCommits(params: {
     owner: params.owner,
     repo: params.repo,
     sha: params.sha,
+    path: params.path || undefined,
     per_page: 25,
     page: params.page ?? 1,
   });
@@ -512,6 +536,399 @@ export async function getCommitDetail(params: { owner: string; repo: string; sha
 }
 
 /**
+ * Lists folders and file blobs in a branch tree for destination selection and duplicate detection.
+ */
+export async function listBranchTreePaths(params: {
+  owner: string;
+  repo: string;
+  branch: string;
+}): Promise<{
+  branchSha: string;
+  dirs: string[];
+  files: Array<{ path: string; sha: string; size: number }>;
+  truncated: boolean;
+}> {
+  const octokit = await getInstallationOctokit();
+  await assertRepoAuthorized(octokit, params.owner, params.repo);
+
+  try {
+    const { data: branchInfo } = await octokit.rest.repos.getBranch({
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+    });
+
+    const { data: tree } = await octokit.rest.git.getTree({
+      owner: params.owner,
+      repo: params.repo,
+      tree_sha: branchInfo.commit.commit.tree.sha,
+      recursive: '1',
+    });
+
+    const dirs: string[] = [];
+    const files: Array<{ path: string; sha: string; size: number }> = [];
+
+    for (const item of tree.tree) {
+      if (!item.path || !item.sha) continue;
+      if (item.type === 'tree') {
+        dirs.push(item.path);
+      } else if (item.type === 'blob') {
+        files.push({
+          path: item.path,
+          sha: item.sha,
+          size: Number(item.size ?? 0),
+        });
+      }
+    }
+
+    dirs.sort((a, b) => a.localeCompare(b));
+    return {
+      branchSha: branchInfo.commit.sha,
+      dirs,
+      files,
+      truncated: Boolean(tree.truncated),
+    };
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 404 || status === 409) {
+      return { branchSha: '', dirs: [], files: [], truncated: false };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Retrieves raw bytes of a repository file safely within serverless payload bounds.
+ */
+export async function getRepoRawFile(params: {
+  owner: string;
+  repo: string;
+  ref?: string;
+  path: string;
+}): Promise<{
+  buffer: Buffer;
+  name: string;
+  size: number;
+  sha: string;
+  previewMime: string | null;
+}> {
+  const octokit = await getInstallationOctokit();
+  const authRepo = await assertRepoAuthorized(octokit, params.owner, params.repo);
+  const targetRef = params.ref || authRepo.defaultBranch;
+  const cleanPath = normalizeRepoRelativePath(params.path);
+
+  if (!isValidRepoPath(cleanPath)) {
+    throw new HttpError(400, 'INVALID_REPO_PATH', 'Invalid repository file path.');
+  }
+
+  const { data } = await octokit.rest.repos.getContent({
+    owner: params.owner,
+    repo: params.repo,
+    path: cleanPath,
+    ref: targetRef,
+  });
+
+  if (Array.isArray(data) || data.type !== 'file') {
+    throw new HttpError(400, 'NOT_A_FILE', 'Target path is not a downloadable file.');
+  }
+
+  const declaredSize = Number(data.size ?? 0);
+  if (declaredSize > MAX_GITHUB_UPLOAD_REQUEST_BYTES) {
+    throw new HttpError(
+      413,
+      'FILE_TOO_LARGE_FOR_PROXY',
+      'File exceeds the 4 MB serverless proxy limit. Download directly via GitHub.',
+    );
+  }
+
+  let buffer: Buffer;
+  if ('content' in data && data.content) {
+    buffer = Buffer.from(data.content, 'base64');
+  } else {
+    const { data: blob } = await octokit.rest.git.getBlob({
+      owner: params.owner,
+      repo: params.repo,
+      file_sha: data.sha,
+    });
+    buffer = Buffer.from(blob.content, 'base64');
+  }
+
+  const ext = data.name.split('.').pop()?.toLowerCase() ?? '';
+  const previewMime = GITHUB_SAFE_INLINE_PREVIEW_MIMES[ext] ?? null;
+
+  return {
+    buffer,
+    name: data.name,
+    size: buffer.length,
+    sha: data.sha,
+    previewMime,
+  };
+}
+
+export interface UploadRepoFileItem {
+  path: string;
+  buffer: Buffer;
+  duplicateStrategy: 'fail' | 'replace' | 'rename' | 'skip';
+  existingSha?: string;
+}
+
+/**
+ * Uploads one or more text/binary files from the browser into a repository branch.
+ * - Single-file upload/replace uses the GitHub Contents API.
+ * - Multi-file or folder upload creates a single atomic commit via the Git Database API.
+ */
+export async function uploadFilesToRepo(params: {
+  userId: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  expectedBaseSha: string;
+  message: string;
+  description?: string;
+  items: UploadRepoFileItem[];
+}) {
+  const octokit = await getInstallationOctokit();
+  await assertRepoAuthorized(octokit, params.owner, params.repo);
+
+  const normalizedItems = params.items.map((item) => ({
+    ...item,
+    path: normalizeRepoRelativePath(item.path),
+  }));
+
+  const validation = validateGitHubUploadBatch({
+    branch: params.branch,
+    message: params.message,
+    files: normalizedItems.map((i) => ({ path: i.path, sizeBytes: i.buffer.length })),
+  });
+  if (!validation.ok) {
+    throw new HttpError(400, 'UPLOAD_VALIDATION_FAILED', validation.reason);
+  }
+
+  const { data: branchInfo } = await octokit.rest.repos.getBranch({
+    owner: params.owner,
+    repo: params.repo,
+    branch: params.branch,
+  });
+
+  if (branchInfo.protected) {
+    throw new HttpError(
+      403,
+      'BRANCH_PROTECTED',
+      `GitHub marks "${params.branch}" as a protected branch. Direct commits are blocked.`,
+    );
+  }
+
+  const currentSha = branchInfo.commit.sha;
+  if (params.expectedBaseSha && currentSha !== params.expectedBaseSha) {
+    await recordAuditEvent({
+      userId: params.userId,
+      action: 'github.upload_conflict',
+      targetType: 'repository',
+      targetId: `${params.owner}/${params.repo}`,
+      status: 'rejected',
+      error: `Expected ${params.expectedBaseSha}, remote is at ${currentSha}`,
+    });
+    throw new HttpError(
+      409,
+      'COMMIT_CONFLICT',
+      `Branch "${params.branch}" advanced remotely (${currentSha.slice(0, 7)}). Refresh the repository before uploading.`,
+    );
+  }
+
+  const { data: baseCommit } = await octokit.rest.git.getCommit({
+    owner: params.owner,
+    repo: params.repo,
+    commit_sha: currentSha,
+  });
+
+  const { data: existingTree } = await octokit.rest.git.getTree({
+    owner: params.owner,
+    repo: params.repo,
+    tree_sha: baseCommit.tree.sha,
+    recursive: '1',
+  });
+
+  const existingByLower = new Map<string, { path: string; sha: string }>();
+  const existingPathSet = new Set<string>();
+  for (const entry of existingTree.tree) {
+    if (entry.type === 'blob' && entry.path && entry.sha) {
+      const lower = entry.path.toLowerCase();
+      existingByLower.set(lower, { path: entry.path, sha: entry.sha });
+      existingPathSet.add(lower);
+    }
+  }
+
+  const resolvedOps: Array<{
+    path: string;
+    buffer: Buffer;
+    existingSha?: string;
+    checksumSha256: string;
+    changeType: 'added' | 'modified';
+  }> = [];
+  const skippedPaths: string[] = [];
+  const conflicts: string[] = [];
+
+  for (const item of normalizedItems) {
+    const existing = existingByLower.get(item.path.toLowerCase());
+    let targetPath = item.path;
+    let existingSha: string | undefined;
+    let changeType: 'added' | 'modified' = 'added';
+
+    if (existing) {
+      if (item.duplicateStrategy === 'skip') {
+        skippedPaths.push(item.path);
+        continue;
+      } else if (item.duplicateStrategy === 'fail') {
+        conflicts.push(item.path);
+        continue;
+      } else if (item.duplicateStrategy === 'rename') {
+        targetPath = resolveDuplicateRepoPath(item.path, existingPathSet);
+        existingPathSet.add(targetPath.toLowerCase());
+      } else if (item.duplicateStrategy === 'replace') {
+        if (item.existingSha && item.existingSha !== existing.sha) {
+          throw new HttpError(
+            409,
+            'COMMIT_CONFLICT',
+            `File "${item.path}" changed remotely since selection. Refresh and confirm replacement.`,
+          );
+        }
+        targetPath = existing.path;
+        existingSha = existing.sha;
+        changeType = 'modified';
+      }
+    } else {
+      existingPathSet.add(targetPath.toLowerCase());
+    }
+
+    const checksumSha256 = crypto.createHash('sha256').update(item.buffer).digest('hex');
+    resolvedOps.push({
+      path: targetPath,
+      buffer: item.buffer,
+      existingSha,
+      checksumSha256,
+      changeType,
+    });
+  }
+
+  if (conflicts.length > 0) {
+    throw new HttpError(
+      409,
+      'DUPLICATE_FILE',
+      `Destination file(s) already exist: ${conflicts.join(', ')}. Choose Replace, Rename, or Skip.`,
+    );
+  }
+
+  if (resolvedOps.length === 0) {
+    return {
+      sha: currentSha,
+      message: 'No files committed (all selected files were skipped).',
+      htmlUrl: `https://github.com/${params.owner}/${params.repo}/tree/${encodeURIComponent(params.branch)}`,
+      filesCommitted: [] as Array<{ path: string; changeType: 'added' | 'modified'; checksumSha256: string; sizeBytes: number }>,
+      skippedPaths,
+    };
+  }
+
+  const fullMessage = params.description?.trim()
+    ? `${params.message.trim()}\n\n${params.description.trim()}`
+    : params.message.trim();
+
+  let commitSha: string;
+  let commitHtmlUrl: string;
+
+  if (resolvedOps.length === 1) {
+    const single = resolvedOps[0]!;
+    const { data: result } = await octokit.rest.repos.createOrUpdateFileContents({
+      owner: params.owner,
+      repo: params.repo,
+      path: single.path,
+      message: fullMessage,
+      content: single.buffer.toString('base64'),
+      branch: params.branch,
+      ...(single.existingSha ? { sha: single.existingSha } : {}),
+    });
+    commitSha = result.commit.sha ?? currentSha;
+    commitHtmlUrl =
+      result.commit.html_url ??
+      `https://github.com/${params.owner}/${params.repo}/commit/${commitSha}`;
+  } else {
+    const treeEntries: Array<{
+      path: string;
+      mode: '100644';
+      type: 'blob';
+      sha: string;
+    }> = [];
+
+    for (const op of resolvedOps) {
+      const { data: blob } = await octokit.rest.git.createBlob({
+        owner: params.owner,
+        repo: params.repo,
+        content: op.buffer.toString('base64'),
+        encoding: 'base64',
+      });
+      treeEntries.push({
+        path: op.path,
+        mode: '100644',
+        type: 'blob',
+        sha: blob.sha,
+      });
+    }
+
+    const { data: newTree } = await octokit.rest.git.createTree({
+      owner: params.owner,
+      repo: params.repo,
+      base_tree: baseCommit.tree.sha,
+      tree: treeEntries,
+    });
+
+    const { data: newCommit } = await octokit.rest.git.createCommit({
+      owner: params.owner,
+      repo: params.repo,
+      message: fullMessage,
+      tree: newTree.sha,
+      parents: [currentSha],
+    });
+
+    await octokit.rest.git.updateRef({
+      owner: params.owner,
+      repo: params.repo,
+      ref: `heads/${params.branch}`,
+      sha: newCommit.sha,
+      force: false,
+    });
+
+    commitSha = newCommit.sha;
+    commitHtmlUrl = `https://github.com/${params.owner}/${params.repo}/commit/${newCommit.sha}`;
+  }
+
+  await recordAuditEvent({
+    userId: params.userId,
+    action: 'github.files_uploaded',
+    targetType: 'repository',
+    targetId: `${params.owner}/${params.repo}`,
+    status: 'succeeded',
+    metadata: {
+      branch: params.branch,
+      commitSha,
+      fileCount: resolvedOps.length,
+      skippedCount: skippedPaths.length,
+    },
+  });
+
+  return {
+    sha: commitSha,
+    message: fullMessage,
+    htmlUrl: commitHtmlUrl,
+    filesCommitted: resolvedOps.map((op) => ({
+      path: op.path,
+      changeType: op.changeType,
+      checksumSha256: op.checksumSha256,
+      sizeBytes: op.buffer.length,
+    })),
+    skippedPaths,
+  };
+}
+
+/**
  * Performs an atomic multi-file Git commit against an expected base commit SHA
  * using the GitHub Git Database API without force pushing.
  */
@@ -522,6 +939,7 @@ export async function commitStagedChanges(params: {
   branch: string;
   expectedBaseSha: string;
   message: string;
+  description?: string;
   changes: StagedFileChange[];
 }) {
   const octokit = await getInstallationOctokit();
@@ -573,9 +991,35 @@ export async function commitStagedChanges(params: {
     commit_sha: currentSha,
   });
 
+  const needsTreeLookup = params.changes.some(
+    (c) =>
+      c.action === 'copy' ||
+      c.action === 'delete_folder' ||
+      c.action === 'rename_folder' ||
+      (c.action === 'rename' && c.content === undefined),
+  );
+
+  const blobMap = new Map<string, { sha: string; mode: '100644' | '100755' | '120000' }>();
+  if (needsTreeLookup) {
+    const { data: treeData } = await octokit.rest.git.getTree({
+      owner: params.owner,
+      repo: params.repo,
+      tree_sha: baseCommit.tree.sha,
+      recursive: '1',
+    });
+    for (const item of treeData.tree) {
+      if (item.type === 'blob' && item.path && item.sha) {
+        blobMap.set(item.path, {
+          sha: item.sha,
+          mode: (item.mode as '100644' | '100755' | '120000') ?? '100644',
+        });
+      }
+    }
+  }
+
   const treeEntries: Array<{
     path: string;
-    mode: '100644';
+    mode: '100644' | '100755' | '120000';
     type: 'blob';
     sha: string | null;
   }> = [];
@@ -591,29 +1035,99 @@ export async function commitStagedChanges(params: {
       continue;
     }
 
-    if (change.action === 'rename' && change.previousPath) {
+    if (change.action === 'delete_folder') {
+      const prefix = `${normalizeRepoRelativePath(change.path)}/`;
+      let matched = 0;
+      for (const [blobPath] of blobMap.entries()) {
+        if (blobPath.startsWith(prefix)) {
+          treeEntries.push({ path: blobPath, mode: '100644', type: 'blob', sha: null });
+          matched++;
+        }
+      }
+      if (matched === 0) {
+        throw new HttpError(404, 'FOLDER_NOT_FOUND', `No files found inside "${change.path}".`);
+      }
+      continue;
+    }
+
+    if (change.action === 'rename_folder' && change.previousPath) {
+      const oldPrefix = `${normalizeRepoRelativePath(change.previousPath)}/`;
+      const newPrefix = `${normalizeRepoRelativePath(change.path)}/`;
+      let matched = 0;
+      for (const [blobPath, info] of blobMap.entries()) {
+        if (blobPath.startsWith(oldPrefix)) {
+          const suffix = blobPath.slice(oldPrefix.length);
+          treeEntries.push({ path: blobPath, mode: '100644', type: 'blob', sha: null });
+          treeEntries.push({ path: `${newPrefix}${suffix}`, mode: info.mode, type: 'blob', sha: info.sha });
+          matched++;
+        }
+      }
+      if (matched === 0) {
+        throw new HttpError(404, 'FOLDER_NOT_FOUND', `No files found inside "${change.previousPath}".`);
+      }
+      continue;
+    }
+
+    if (change.action === 'copy' && change.sourcePath) {
+      const src = blobMap.get(normalizeRepoRelativePath(change.sourcePath));
+      if (!src) {
+        throw new HttpError(404, 'SOURCE_FILE_NOT_FOUND', `Source file "${change.sourcePath}" not found.`);
+      }
       treeEntries.push({
-        path: change.previousPath,
+        path: normalizeRepoRelativePath(change.path),
+        mode: src.mode,
+        type: 'blob',
+        sha: src.sha,
+      });
+      continue;
+    }
+
+    if (change.action === 'rename' && change.previousPath) {
+      const prevClean = normalizeRepoRelativePath(change.previousPath);
+      treeEntries.push({
+        path: prevClean,
         mode: '100644',
         type: 'blob',
         sha: null,
       });
+      if (change.content === undefined) {
+        const existingBlob = blobMap.get(prevClean);
+        if (!existingBlob) {
+          throw new HttpError(404, 'SOURCE_FILE_NOT_FOUND', `Source file "${prevClean}" not found.`);
+        }
+        treeEntries.push({
+          path: normalizeRepoRelativePath(change.path),
+          mode: existingBlob.mode,
+          type: 'blob',
+          sha: existingBlob.sha,
+        });
+        continue;
+      }
     }
+
+    const base64Content =
+      change.encoding === 'base64'
+        ? (change.content ?? '')
+        : Buffer.from(change.content ?? '', 'utf8').toString('base64');
 
     const { data: blob } = await octokit.rest.git.createBlob({
       owner: params.owner,
       repo: params.repo,
-      content: Buffer.from(change.content ?? '', 'utf8').toString('base64'),
+      content: base64Content,
       encoding: 'base64',
     });
 
     treeEntries.push({
-      path: change.path,
+      path: normalizeRepoRelativePath(change.path),
       mode: '100644',
       type: 'blob',
       sha: blob.sha,
     });
   }
+
+  const fullMessage = params.description?.trim()
+    ? `${params.message.trim()}\n\n${params.description.trim()}`
+    : params.message.trim();
 
   const { data: newTree } = await octokit.rest.git.createTree({
     owner: params.owner,
@@ -625,7 +1139,7 @@ export async function commitStagedChanges(params: {
   const { data: newCommit } = await octokit.rest.git.createCommit({
     owner: params.owner,
     repo: params.repo,
-    message: params.message.trim(),
+    message: fullMessage,
     tree: newTree.sha,
     parents: [currentSha],
   });
@@ -656,6 +1170,7 @@ export async function commitStagedChanges(params: {
     sha: newCommit.sha,
     message: newCommit.message,
     htmlUrl: `https://github.com/${params.owner}/${params.repo}/commit/${newCommit.sha}`,
+    filesCommitted: treeEntries.length,
   };
 }
 

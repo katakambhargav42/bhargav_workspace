@@ -1,0 +1,9 @@
+.next
+node_modules
+public/monaco
+coverage
+playwright-report
+test-results
+data
+backups
+pnpm-lock.yaml

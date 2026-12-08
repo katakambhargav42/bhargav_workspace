@@ -1,0 +1,66 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# Testing & Coverage
+/coverage
+/playwright-report
+/test-results
+/.playwright-auth
+
+# Next.js
+/.next/
+/out/
+next-env.d.ts
+
+# Generated static editor assets
+/public/monaco/
+
+# Production
+/build
+
+# Debug & Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+*.log
+
+# Local environment & secret files (never exclude .env.example)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+.env.*.local
+*.pem
+*.key
+*.p12
+
+# Local databases & backups
+/data/*.db
+/data/*.sqlite
+/data/*.sqlite3
+/data/*.db-wal
+/data/*.db-shm
+/backups/
+*.backup.json
+*.backup.zip
+*.tar.gz
+
+# Vercel & Cloudflare
+/.vercel
+/.wrangler
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
